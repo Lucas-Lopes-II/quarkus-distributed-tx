@@ -17,7 +17,7 @@ shared test suite** (`transfer-tck`), so any difference you observe is a differe
 in transaction strategy and nothing else.
 
 > **Status.** All three stacks are complete and fully tested — `mvn clean verify`
-> runs 27 integration tests across the three implementations, none skipped.
+> runs 35 integration tests across the three implementations, none skipped.
 
 ## Architecture
 
@@ -151,11 +151,11 @@ the way there. `transfer-kafka` consumes a `TransferRequest`, moves the money,
 publishes the outcome and commits all of it at once:
 
 ```java
-return emitter.withTransactionAndAck(message, tx ->
+return emitter.withTransaction(message, tx ->
 {
   apply(requestId, message.getPayload()).ifPresent(tx::send);
   return Uni.createFrom().voidItem();
-});
+})
 ```
 
 The Kafka transaction is the **outer** one, so it owns the offsets; the database
@@ -168,15 +168,41 @@ which, paired with a rolled-back database, puts both resources back where they w
 | Transfer succeeds | Committed | Event visible to a `read_committed` reader | 1 |
 | Business rejection | `REJECTED` row, balances untouched | Rejection event published | 1 |
 | Failure between the commits | Rolled back | Transaction aborted, nothing visible | 2 |
+| Failure after the database commit | Committed | Stored outcome published on redelivery | 2 |
 
-The middle row is a deliberate choice: a business rejection is an **outcome**, not a
+The rejection row is a deliberate choice: a business rejection is an **outcome**, not a
 transaction failure, so it commits and lets the offset advance. Aborting there would
 return a message whose next delivery would be refused for the same reason, for ever.
 
 What remains is the gap this variant is named for. A process that dies between the
-database commit and the Kafka commit leaves an applied transfer whose message comes
-back, which the `PROCESSED_REQUESTS` ledger absorbs — the replay finds its own row
-and does nothing. Upstream [KIP-939](https://issues.apache.org/jira/browse/KAFKA-15370)
+database commit and the Kafka commit, or a Kafka commit that fails there, leaves an
+applied transfer whose message comes back. The `PROCESSED_REQUESTS` ledger therefore
+stores the outcome event with the request, in the same database transaction as the
+transfer, and later records when that event was published. The replay finds its own row
+and, as long as the row carries no publication mark, sends the stored outcome inside its
+own Kafka transaction — the event goes out once and the offset moves with it.
+
+The mark can only follow the Kafka commit, so the listener writes it afterwards, in a
+database transaction of its own, and only then acknowledges the message:
+
+```java
+  .emitOn(Infrastructure.getDefaultWorkerPool())
+  .invoke(() -> markPublished(requestId))
+  .onItemOrFailure().transformToUni((item, failure) -> Uni.createFrom()
+    .completionStage(failure == null ? message.ack() : message.nack(failure)));
+```
+
+`withTransaction` fails when the transaction aborts, which is what keeps an aborted
+outcome unmarked. `withTransactionAndAck` could not be used here: it settles an abort
+with a nack, which `failure-strategy=ignore` completes normally, so it ends the same way
+whether the transaction committed or not.
+
+A client that retries a request which already succeeded finds the mark and gets nothing
+new. A process that dies between the Kafka commit and the mark publishes the outcome
+again on the next replay: the window trades a possible loss for a possible duplicate,
+which a consumer can detect by `requestId`. Rows recorded before the ledger kept outcomes
+have nothing to send, so their replay still does nothing.
+Upstream [KIP-939](https://issues.apache.org/jira/browse/KAFKA-15370)
 adds a prepare/commit handshake to Kafka, which would turn this chaining into
 genuine coordination; it has not shipped.
 
@@ -273,10 +299,13 @@ mvn clean verify
   plus saga-only assertions about the `COMPENSATED` audit row and released reservations.
 - `MoneyTransferKafkaIT` (transfer-kafka): the contract against the chained-transaction
   stack, with repository-based probes, proving it honours the same REST surface.
-- `TransferKafkaTransactionIT` (transfer-kafka): the four transaction outcomes. The
-  rollback case asserts **two deliveries and one movement**, which proves the first
-  attempt left both the database and the broker untouched without depending on
-  observing an intermediate state.
+- `TransferKafkaTransactionIT` (transfer-kafka): the transaction outcomes, the residual
+  window included. The rollback case asserts **two deliveries and one movement**, which
+  proves the first attempt left both the database and the broker untouched without
+  depending on observing an intermediate state. The residual-window cases abort the
+  Kafka transaction after the database commit and assert **two deliveries and a single
+  event** naming the transfer the ledger recorded, which proves the replay published the
+  stored outcome rather than applying the request again.
 - `AccountResourceIT` (account): account CRUD, debit/credit, 404 on unknown account,
   and rejection of overdrafts and invalid amounts. Unchanged by the LRA work, which
   is how we know the participant endpoints were added additively.
