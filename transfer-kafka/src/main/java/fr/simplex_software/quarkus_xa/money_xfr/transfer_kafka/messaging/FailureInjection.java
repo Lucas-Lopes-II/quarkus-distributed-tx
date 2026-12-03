@@ -10,6 +10,7 @@ public class FailureInjection
 {
   private final Set<String> failures = ConcurrentHashMap.newKeySet();
   private final Set<String> halts = ConcurrentHashMap.newKeySet();
+  private final Set<String> aborts = ConcurrentHashMap.newKeySet();
 
   public void armOnce(String requestId)
   {
@@ -29,5 +30,15 @@ public class FailureInjection
   public boolean consumeHalt(String requestId)
   {
     return halts.remove(requestId);
+  }
+
+  public void armAbortOnce(String requestId)
+  {
+    aborts.add(requestId);
+  }
+
+  public boolean consumeAbort(String requestId)
+  {
+    return aborts.remove(requestId);
   }
 }
