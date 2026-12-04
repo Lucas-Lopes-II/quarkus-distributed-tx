@@ -17,7 +17,7 @@ shared test suite** (`transfer-tck`), so any difference you observe is a differe
 in transaction strategy and nothing else.
 
 > **Status.** All three stacks are complete and fully tested — `mvn clean verify`
-> runs 35 integration tests across the three implementations, none skipped.
+> runs 36 integration tests across the three implementations, none skipped.
 
 ## Architecture
 
@@ -168,7 +168,7 @@ which, paired with a rolled-back database, puts both resources back where they w
 | Transfer succeeds | Committed | Event visible to a `read_committed` reader | 1 |
 | Business rejection | `REJECTED` row, balances untouched | Rejection event published | 1 |
 | Failure between the commits | Rolled back | Transaction aborted, nothing visible | 2 |
-| Failure after the database commit | Committed | Stored outcome published on redelivery | 2 |
+| Failure after the database commit | Committed | Outcome rebuilt and published on redelivery | 2 |
 
 The rejection row is a deliberate choice: a business rejection is an **outcome**, not a
 transaction failure, so it commits and lets the offset advance. Aborting there would
@@ -177,10 +177,14 @@ return a message whose next delivery would be refused for the same reason, for e
 What remains is the gap this variant is named for. A process that dies between the
 database commit and the Kafka commit, or a Kafka commit that fails there, leaves an
 applied transfer whose message comes back. The `PROCESSED_REQUESTS` ledger therefore
-stores the outcome event with the request, in the same database transaction as the
-transfer, and later records when that event was published. The replay finds its own row
-and, as long as the row carries no publication mark, sends the stored outcome inside its
-own Kafka transaction — the event goes out once and the offset moves with it.
+keeps, next to the transfer the request applied, the reason of a rejection, which `XFERS`
+does not hold, and later records when the outcome was published. The replay finds its own
+row and, as long as the row carries no publication mark, rebuilds the outcome from that
+transfer and sends it inside its own Kafka transaction — the event goes out once and the
+offset moves with it. Nothing is serialized, so the event cannot disagree with the
+database: a transfer corrected through `PUT /xfers/{transferId}` in the meantime is
+published as corrected, and one deleted in the meantime publishes nothing and logs a
+warning.
 
 The mark can only follow the Kafka commit, so the listener writes it afterwards, in a
 database transaction of its own, and only then acknowledges the message:
@@ -200,8 +204,9 @@ whether the transaction committed or not.
 A client that retries a request which already succeeded finds the mark and gets nothing
 new. A process that dies between the Kafka commit and the mark publishes the outcome
 again on the next replay: the window trades a possible loss for a possible duplicate,
-which a consumer can detect by `requestId`. Rows recorded before the ledger kept outcomes
-have nothing to send, so their replay still does nothing.
+which a consumer can detect by `requestId`. Rows recorded before the mark existed carry
+none, so the replay of their request publishes the outcome again, without the reason of a
+rejection: the same trade, a possible duplicate rather than a possible loss.
 Upstream [KIP-939](https://issues.apache.org/jira/browse/KAFKA-15370)
 adds a prepare/commit handshake to Kafka, which would turn this chaining into
 genuine coordination; it has not shipped.
@@ -304,8 +309,9 @@ mvn clean verify
   proves the first attempt left both the database and the broker untouched without
   depending on observing an intermediate state. The residual-window cases abort the
   Kafka transaction after the database commit and assert **two deliveries and a single
-  event** naming the transfer the ledger recorded, which proves the replay published the
-  stored outcome rather than applying the request again.
+  event** naming the transfer the ledger recorded, which proves the replay published its
+  outcome rather than applying the request again. A transfer corrected before the replay
+  is published with its corrected amount, and a deleted one publishes nothing.
 - `AccountResourceIT` (account): account CRUD, debit/credit, 404 on unknown account,
   and rejection of overdrafts and invalid amounts. Unchanged by the LRA work, which
   is how we know the participant endpoints were added additively.
