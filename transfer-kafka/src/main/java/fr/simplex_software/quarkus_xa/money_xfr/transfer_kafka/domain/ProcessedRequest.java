@@ -15,8 +15,8 @@ public class ProcessedRequest
   private String transferId;
   @Column(name = "PROCESSED_AT", nullable = false)
   private LocalDateTime processedAt;
-  @Column(name = "OUTCOME", columnDefinition = "TEXT")
-  private String outcome;
+  @Column(name = "REASON", columnDefinition = "TEXT")
+  private String reason;
   @Column(name = "PUBLISHED_AT")
   private LocalDateTime publishedAt;
 
@@ -29,12 +29,12 @@ public class ProcessedRequest
     this(requestId, transferId, processedAt, null);
   }
 
-  public ProcessedRequest(String requestId, String transferId, LocalDateTime processedAt, String outcome)
+  public ProcessedRequest(String requestId, String transferId, LocalDateTime processedAt, String reason)
   {
     this.requestId = requestId;
     this.transferId = transferId;
     this.processedAt = processedAt;
-    this.outcome = outcome;
+    this.reason = reason;
   }
 
   public String getRequestId()
@@ -67,14 +67,14 @@ public class ProcessedRequest
     this.processedAt = processedAt;
   }
 
-  public String getOutcome()
+  public String getReason()
   {
-    return outcome;
+    return reason;
   }
 
-  public void setOutcome(String outcome)
+  public void setReason(String reason)
   {
-    this.outcome = outcome;
+    this.reason = reason;
   }
 
   public LocalDateTime getPublishedAt()

@@ -1,7 +1,5 @@
 package fr.simplex_software.quarkus_xa.money_xfr.transfer_kafka.messaging;
 
-import com.fasterxml.jackson.core.*;
-import com.fasterxml.jackson.databind.*;
 import fr.simplex_software.quarkus_xa.money_xfr.common.*;
 import fr.simplex_software.quarkus_xa.money_xfr.common.domain.*;
 import fr.simplex_software.quarkus_xa.money_xfr.common.exception.*;
@@ -37,8 +35,6 @@ public class TransferRequestListener
   ProcessedRequestRepository processedRequestRepository;
   @Inject
   FailureInjection failureInjection;
-  @Inject
-  ObjectMapper objectMapper;
   @Inject
   Logger logger;
   @Channel("transfer-events")
@@ -106,9 +102,16 @@ public class TransferRequestListener
 
   private Optional<TransferEvent> unpublishedOutcomeOf(ProcessedRequest processed)
   {
-    if (processed.isPublished() || processed.getOutcome() == null)
+    if (processed.isPublished())
       return Optional.empty();
-    return Optional.of(fromJson(processed.getOutcome()));
+    Optional<TransferEvent> outcome = QuarkusTransaction.requiringNew()
+      .call(() -> transferRepository.getTransfer(processed.getTransferId())
+        .map(transfer -> TransferEvent.of(processed.getRequestId(), transfer.toDto(),
+          Objects.requireNonNullElse(processed.getReason(), ""))));
+    if (outcome.isEmpty())
+      logger.warnf("### the transfer %s of %s no longer exists, so its outcome cannot be published",
+        processed.getTransferId(), processed.getRequestId());
+    return outcome;
   }
 
   private TransferEvent complete(String requestId, TransferRequest request)
@@ -116,13 +119,12 @@ public class TransferRequestListener
     return QuarkusTransaction.requiringNew().call(() ->
     {
       TransferDto transfer = transferService.processTransfer(request);
-      TransferEvent event = TransferEvent.of(requestId, transfer);
-      processedRequestRepository.record(new ProcessedRequest(requestId, transfer.getTransferId(),
-        LocalDateTime.now(), toJson(event)));
+      processedRequestRepository.record(
+        new ProcessedRequest(requestId, transfer.getTransferId(), LocalDateTime.now()));
       if (failureInjection.consume(requestId))
         throw new IllegalStateException(
           "### injected failure between the database write and the Kafka commit");
-      return event;
+      return TransferEvent.of(requestId, transfer);
     });
   }
 
@@ -134,10 +136,9 @@ public class TransferRequestListener
         request.getDestinationAccountId(), request.getAmount(), request.getCurrency(),
         TransferStatus.REJECTED, LocalDateTime.now());
       transferRepository.createTransfer(rejected);
-      TransferEvent event = TransferEvent.of(requestId, rejected.toDto(), reason);
-      processedRequestRepository.record(new ProcessedRequest(requestId, rejected.getTransferId(),
-        LocalDateTime.now(), toJson(event)));
-      return event;
+      processedRequestRepository.record(
+        new ProcessedRequest(requestId, rejected.getTransferId(), LocalDateTime.now(), reason));
+      return TransferEvent.of(requestId, rejected.toDto(), reason);
     });
   }
 
@@ -152,32 +153,6 @@ public class TransferRequestListener
     {
       logger.warnf(runtimeException, "### the outcome of %s is published but not marked as such, "
         + "so a replay of this request would publish it again", requestId);
-    }
-  }
-
-  private String toJson(TransferEvent event)
-  {
-    try
-    {
-      return objectMapper.writeValueAsString(event);
-    }
-    catch (JsonProcessingException jsonProcessingException)
-    {
-      throw new IllegalStateException("### the outcome of %s cannot be stored"
-        .formatted(event.requestId()), jsonProcessingException);
-    }
-  }
-
-  private TransferEvent fromJson(String outcome)
-  {
-    try
-    {
-      return objectMapper.readValue(outcome, TransferEvent.class);
-    }
-    catch (JsonProcessingException jsonProcessingException)
-    {
-      throw new IllegalStateException("### the stored outcome %s cannot be read"
-        .formatted(outcome), jsonProcessingException);
     }
   }
 

@@ -2,11 +2,14 @@ package fr.simplex_software.quarkus_xa.money_xfr.transfer_kafka.tests;
 
 import fr.simplex_software.quarkus_xa.money_xfr.account_repository.*;
 import fr.simplex_software.quarkus_xa.money_xfr.common.domain.*;
+import fr.simplex_software.quarkus_xa.money_xfr.transfer_core.domain.*;
+import fr.simplex_software.quarkus_xa.money_xfr.transfer_core.repository.*;
 import fr.simplex_software.quarkus_xa.money_xfr.transfer_kafka.domain.*;
 import fr.simplex_software.quarkus_xa.money_xfr.transfer_kafka.messaging.*;
 import fr.simplex_software.quarkus_xa.money_xfr.transfer_kafka.repository.*;
 import io.quarkus.narayana.jta.*;
 import io.quarkus.test.junit.*;
+import io.restassured.http.*;
 import io.smallrye.reactive.messaging.kafka.api.*;
 import jakarta.inject.*;
 import org.eclipse.microprofile.reactive.messaging.*;
@@ -36,6 +39,8 @@ public class TransferKafkaTransactionIT
   @Inject
   ProcessedRequestRepository processedRequestRepository;
   @Inject
+  TransferRepository transferRepository;
+  @Inject
   TransferEventObserver observer;
   @Inject
   TransferRequestListener listener;
@@ -55,6 +60,17 @@ public class TransferKafkaTransactionIT
   {
     return QuarkusTransaction.requiringNew()
       .call(() -> processedRequestRepository.getProcessedRequest(requestId).orElseThrow());
+  }
+
+  private void recordUnpublished(String requestId, String transferId)
+  {
+    QuarkusTransaction.requiringNew().run(() ->
+    {
+      transferRepository.createTransfer(new Transfer(transferId, SOURCE, DESTINATION, AMOUNT, "EUR",
+        TransferStatus.COMPLETED, LocalDateTime.now()));
+      processedRequestRepository.record(
+        new ProcessedRequest(requestId, transferId, LocalDateTime.now()));
+    });
   }
 
   private void publish(String requestId, BigDecimal amount)
@@ -112,7 +128,7 @@ public class TransferKafkaTransactionIT
 
   @Test
   @Order(25)
-  public void listener_failureAfterTheDatabaseCommit_publishesTheStoredOutcomeOnRedelivery()
+  public void listener_failureAfterTheDatabaseCommit_publishesTheOutcomeOnRedelivery()
   {
     String requestId = "REQ-LOST-OUTCOME";
     BigDecimal sourceBefore = balanceOf(SOURCE);
@@ -204,13 +220,45 @@ public class TransferKafkaTransactionIT
 
   @Test
   @Order(45)
-  public void listener_requestRecordedWithoutAnOutcome_publishesNothing()
+  public void listener_transferCorrectedBeforeTheReplay_publishesTheCorrectedTransfer()
   {
-    String requestId = "REQ-NO-OUTCOME";
+    String requestId = "REQ-CORRECTED";
+    String transferId = "TRF-CORRECTED";
+    BigDecimal corrected = new BigDecimal("43.21");
     BigDecimal sourceBefore = balanceOf(SOURCE);
-    QuarkusTransaction.requiringNew().run(() -> processedRequestRepository
-      .record(new ProcessedRequest(requestId, "TRF-NO-OUTCOME", LocalDateTime.now())));
+    recordUnpublished(requestId, transferId);
 
+    given().contentType(ContentType.JSON)
+      .body(Map.of("sourceAccountId", SOURCE, "destinationAccountId", DESTINATION,
+        "amount", corrected, "currency", "EUR", "status", TransferStatus.COMPLETED.name(),
+        "timestamp", "2026-01-01T10:00:00"))
+      .when().put("/xfers/{id}", transferId)
+      .then().statusCode(200);
+    publish(requestId, AMOUNT);
+
+    await().atMost(TIMEOUT).untilAsserted(() ->
+    {
+      assertThat(eventsOf(requestId)).singleElement().satisfies(event ->
+      {
+        assertThat(event.transferId()).isEqualTo(transferId);
+        assertThat(event.amount()).isEqualByComparingTo(corrected);
+      });
+      assertThat(processedRequestOf(requestId).isPublished()).isTrue();
+    });
+    assertThat(listener.deliveriesOf(requestId)).isEqualTo(1);
+    assertThat(balanceOf(SOURCE)).isEqualByComparingTo(sourceBefore);
+  }
+
+  @Test
+  @Order(47)
+  public void listener_transferDeletedBeforeTheReplay_publishesNothing()
+  {
+    String requestId = "REQ-DELETED";
+    String transferId = "TRF-DELETED";
+    BigDecimal sourceBefore = balanceOf(SOURCE);
+    recordUnpublished(requestId, transferId);
+
+    given().when().delete("/xfers/{id}", transferId).then().statusCode(204);
     publish(requestId, AMOUNT);
 
     await().atMost(TIMEOUT)
